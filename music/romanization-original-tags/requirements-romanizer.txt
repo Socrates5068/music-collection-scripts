@@ -1,0 +1,2 @@
+mutagen>=1.47,<2
+pykakasi>=2.3,<3
