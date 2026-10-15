@@ -10,7 +10,7 @@
 # - NO modifica archivos .opus.
 # - Soporta subcarpetas.
 # - Soporta nombres con tildes, ñ, japonés, etc.
-# - Genera un log de eliminados y omitidos.
+# - Genera un log solo si ocurre un error al eliminar.
 #
 # USO:
 #   Vista previa (no borra nada):
@@ -23,8 +23,10 @@
 #   .\delete_music_originals.ps1 "E:\\Music" -DeleteWithoutOpus
 #
 # ============================================================
+# 
+#[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+# Desactivadndo la confirmación de eliminación para que no pregunte por cada archivo.
 
-[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param (
     [Parameter(Mandatory = $false, Position = 0)]
     [string]$RootPath = '.',
@@ -69,7 +71,12 @@ $RootPath = (Resolve-Path -LiteralPath $RootPath).Path
 $LogFile = Join-Path $RootPath 'delete_music_originals.log'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-[System.IO.File]::WriteAllText($LogFile, '', $Utf8NoBom)
+if (Test-Path -LiteralPath $LogFile -PathType Leaf) {
+    Remove-Item `
+        -LiteralPath $LogFile `
+        -Force `
+        -ErrorAction Stop
+}
 
 # ============================================================
 # FUNCIÓN: VALIDAR OPUS
@@ -233,12 +240,6 @@ foreach ($sourceFile in $files) {
                 Remove-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
                 $deleted++
 
-                [System.IO.File]::AppendAllText(
-                    $LogFile,
-                    "[DELETED] $sourcePath`r`n",
-                    $Utf8NoBom
-                )
-
                 Write-Host "ELIMINADO: $sourcePath" -ForegroundColor Green
             }
             catch {
@@ -268,12 +269,6 @@ foreach ($sourceFile in $files) {
         $missingOpus++
         $skipped++
 
-        [System.IO.File]::AppendAllText(
-            $LogFile,
-            "[NO_OPUS] $sourcePath :: esperado $opusPath`r`n",
-            $Utf8NoBom
-        )
-
         Write-Host "NO SE BORRA (falta OPUS): $sourcePath" -ForegroundColor Yellow
         continue
     }
@@ -289,12 +284,6 @@ foreach ($sourceFile in $files) {
         $invalidOpus++
         $skipped++
 
-        [System.IO.File]::AppendAllText(
-            $LogFile,
-            "[INVALID_OPUS] $sourcePath :: $opusPath`r`n",
-            $Utf8NoBom
-        )
-
         Write-Host "NO SE BORRA (OPUS inválido): $sourcePath" -ForegroundColor Red
         continue
     }
@@ -308,12 +297,6 @@ foreach ($sourceFile in $files) {
         try {
             Remove-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
             $deleted++
-
-            [System.IO.File]::AppendAllText(
-                $LogFile,
-                "[DELETED] $sourcePath :: OPUS OK -> $opusPath`r`n",
-                $Utf8NoBom
-            )
 
             Write-Host "ELIMINADO: $sourcePath" -ForegroundColor Green
         }
@@ -352,7 +335,9 @@ Write-Host "Sin OPUS         : $missingOpus" -ForegroundColor Yellow
 Write-Host "OPUS inválido    : $invalidOpus" -ForegroundColor Red
 Write-Host "Errores borrando : $deleteErrors" -ForegroundColor Red
 Write-Host ''
-Write-Host "Log: $LogFile" -ForegroundColor White
+if ($deleteErrors -gt 0) {
+    Write-Host "Log de errores: $LogFile" -ForegroundColor White
+}
 Write-Host ''
 
 if ($DeleteWithoutOpus) {

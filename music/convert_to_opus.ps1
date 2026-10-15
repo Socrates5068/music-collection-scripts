@@ -17,7 +17,7 @@
 # - Si el OPUS ya existe y es valido, lo salta
 # - Si el OPUS existente no es valido, lo regenera
 # - No usa archivos temporales de audio
-# - Genera un log de errores
+# - Genera un log solo si ocurre algun error
 #
 # Uso:
 #   .\convert_to_opus.ps1
@@ -430,11 +430,12 @@ $root = (Resolve-Path -LiteralPath $RootPath).Path
 
 $logFile = Join-Path $root "convert_to_opus_errors.log"
 
-[System.IO.File]::WriteAllText(
-    $logFile,
-    "",
-    $Utf8NoBom
-)
+if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+    Remove-Item `
+        -LiteralPath $logFile `
+        -Force `
+        -ErrorAction Stop
+}
 
 # ============================================================
 # BUSCAR ARCHIVOS DE AUDIO RECURSIVAMENTE
