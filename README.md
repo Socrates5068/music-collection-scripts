@@ -18,10 +18,9 @@ Este repositorio reúne scripts para convertir y administrar archivos de música
 
 | Archivo | Para qué sirve |
 | --- | --- |
-| [`music/convert_to_opus.ps1`](music/convert_to_opus.ps1) | Convierte recursivamente archivos de audio en una carpeta. |
+| [`music/convert_to_opus.ps1`](music/convert_to_opus.ps1) | Convierte recursivamente archivos de audio en una carpeta y, opcionalmente, elimina los originales convertidos. |
 | [`music/convert_to_opus_from_list.ps1`](music/convert_to_opus_from_list.ps1) | Convierte a partir de una playlist M3U/M3U8. |
 | [`music/delete_mp3_from_list.ps1`](music/delete_mp3_from_list.ps1) | Elimina, con protecciones, los originales enumerados en una playlist. |
-| [`music/delete_music_originals.ps1`](music/delete_music_originals.ps1) | Elimina recursivamente originales que tengan un OPUS válido. |
 | [`music/convert_m3u_to_jellyfin.ps1`](music/convert_m3u_to_jellyfin.ps1) | Importa una playlist M3U a Jellyfin creando otra playlist. |
 | [`music/cover_artist_download.py`](music/cover_artist_download.py) | Busca y descarga una imagen por cada carpeta de artista. |
 | [`Calibre/tag-map-rules.json`](Calibre/tag-map-rules.json) | Reglas de reemplazo de etiquetas en inglés por etiquetas en español. |
@@ -32,14 +31,30 @@ Este repositorio reúne scripts para convertir y administrar archivos de música
 
 [`convert_to_opus.ps1`](music/convert_to_opus.ps1) busca recursivamente archivos `.mp3`, `.wav`, `.flac`, `.m4a` y `.ogg`; guarda cada `.opus` en la misma carpeta que el original. Conserva metadatos, carátulas y fechas de archivo. Un OPUS existente y válido se omite; uno que no pase la validación se vuelve a generar.
 
-La carpeta raíz predeterminada es el directorio actual (`.`) y el bitrate predeterminado es `128k`. Edita `$RootPath` y `$Bitrate` al principio del script si necesitas otros valores. Ejemplo:
+La carpeta raíz es el primer argumento (por defecto, el directorio actual) y el bitrate se indica con `-Bitrate` (por defecto `128k`):
 
 ```powershell
-Set-Location "D:\Music"
-& "C:\ruta\al\repositorio\music\convert_to_opus.ps1"
+& "C:\ruta\al\repositorio\music\convert_to_opus.ps1" "D:\Music" -Bitrate 160k
 ```
 
-El script requiere `ffmpeg.exe` y `ffprobe.exe`. Escribe los errores en `convert_to_opus_errors.log` dentro de la carpeta raíz; el archivo de log se reinicia en cada ejecución.
+Opciones:
+
+| Opción | Efecto |
+| --- | --- |
+| `-DeleteOriginals` | Tras convertir (o si ya existía un OPUS válido), elimina el original. Solo borra si FFprobe valida el `.opus`. |
+| `-UseRecycleBin` | Con `-DeleteOriginals`, envía los originales a la papelera en vez de borrarlos definitivamente. |
+| `-DryRun` | Vista previa: muestra qué se convertiría y qué se borraría, sin tocar nada. |
+
+```powershell
+& "C:\ruta\al\repositorio\music\convert_to_opus.ps1" "D:\Music" -DeleteOriginals -DryRun
+& "C:\ruta\al\repositorio\music\convert_to_opus.ps1" "D:\Music" -DeleteOriginals
+```
+
+Si en una misma carpeta hay originales con el mismo nombre base (por ejemplo `cancion.mp3` y `cancion.flac`), ambos producirían el mismo `.opus`; el script nunca los borra y los anota en el log para que los revises. Nunca elimina archivos `.opus`.
+
+Al terminar muestra el tiempo total y el espacio: tamaño de los originales convertidos frente a los OPUS generados, el ahorro en porcentaje y, con `-DeleteOriginals`, el espacio neto liberado en disco.
+
+El script requiere `ffmpeg.exe` y `ffprobe.exe`. Escribe errores y avisos en `convert_to_opus_errors.log` dentro de la carpeta raíz; el archivo de log se reinicia en cada ejecución. Termina con código de salida `1` si hubo errores.
 
 ### Solo las canciones de una playlist
 
@@ -82,17 +97,7 @@ Este script requiere `ffprobe.exe` incluso si se usa `-DeleteWithoutOpus`. Escri
 
 ### En una carpeta completa
 
-[`delete_music_originals.ps1`](music/delete_music_originals.ps1) recorre la carpeta y sus subcarpetas buscando `.mp3`, `.wav`, `.flac`, `.m4a` y `.ogg`. La forma recomendada es revisar primero con `-WhatIf`:
-
-```powershell
-& "C:\ruta\al\repositorio\music\delete_music_originals.ps1" `
-  "D:\Music" `
-  -WhatIf
-```
-
-Al quitar `-WhatIf`, PowerShell podrá solicitar confirmación antes de borrar. De forma predeterminada, solo elimina un original cuando encuentra en la misma carpeta un archivo con el mismo nombre base y extensión `.opus`, y FFprobe confirma que es válido. No elimina archivos `.opus`.
-
-La opción `-DeleteWithoutOpus` permite borrar los originales sin comprobar que exista un OPUS válido; no se recomienda. En este modo no se requiere FFprobe. El log `delete_music_originals.log` se guarda dentro de la carpeta analizada y se reinicia en cada ejecución.
+Usa `convert_to_opus.ps1` con `-DeleteOriginals` (ver [Carpeta completa](#carpeta-completa)); empieza con `-DryRun`.
 
 ## Crear una playlist en Jellyfin
 

@@ -1,42 +1,74 @@
 ﻿# ============================================================
 # convert_to_opus.ps1
 #
-# Convierte archivos MP3, WAV, FLAC, M4A y OGG a OPUS de forma recursiva.
+# Convierte archivos MP3, WAV, FLAC, M4A y OGG a OPUS de forma recursiva
+# y, opcionalmente, elimina los originales ya convertidos.
 #
 # Caracteristicas:
 # - Busca .mp3, .wav, .flac, .m4a y .ogg en la carpeta raiz y subcarpetas
 # - Guarda el .opus en la misma carpeta del archivo original
-# - Conserva metadatos
-# - Conserva correctamente UTF-8 (tildes, ñ, japones, etc.)
-# - Conserva caratulas embebidas
-# - Normaliza las caratulas a JPEG limpio
-# - Usa METADATA_BLOCK_PICTURE para el artwork
+# - Conserva metadatos (UTF-8: tildes, enie, japones, etc.)
+# - Conserva caratulas embebidas, normalizadas a JPEG limpio
+#   (METADATA_BLOCK_PICTURE)
 # - Si el archivo de origen ya contiene Opus, copia el audio sin recodificar
 # - Conserva CreationTime y LastWriteTime
-# - Si una fecha no esta disponible, usa fecha/hora actual
-# - Si el OPUS ya existe y es valido, lo salta
-# - Si el OPUS existente no es valido, lo regenera
-# - No usa archivos temporales de audio
-# - Genera un log solo si ocurre algun error
+# - Si el OPUS ya existe y es valido, lo salta; si no es valido, lo regenera
+# - Con -DeleteOriginals elimina el original SOLO si su OPUS es valido
+# - Nunca elimina originales que comparten nombre base en la misma carpeta
+#   (p. ej. "cancion.mp3" y "cancion.flac"), porque comparten el mismo .opus
+# - Muestra al final el espacio ahorrado / liberado y el tiempo total
+# - Genera un log solo si ocurre algun error o aviso
 #
 # Uso:
-#   .\convert_to_opus.ps1
+#   Convertir la carpeta actual (no borra nada):
+#     .\convert_to_opus.ps1
 #
-# La carpeta actual es la raiz por defecto.
+#   Convertir otra carpeta con otro bitrate:
+#     .\convert_to_opus.ps1 "D:\Music" -Bitrate 160k
 #
-# Para otra carpeta, editar:
-#   $RootPath = "D:\Musica"
+#   Convertir y eliminar los originales convertidos:
+#     .\convert_to_opus.ps1 "D:\Music" -DeleteOriginals
 #
-# Para cambiar bitrate:
-#   $Bitrate = "128k"
+#   Igual, pero enviando los originales a la papelera:
+#     .\convert_to_opus.ps1 "D:\Music" -DeleteOriginals -UseRecycleBin
+#
+#   Vista previa (no convierte ni borra nada):
+#     .\convert_to_opus.ps1 "D:\Music" -DeleteOriginals -DryRun
 # ============================================================
 
-$Bitrate = "128k"
-$RootPath = "."
+param (
+    [Parameter(Position = 0)]
+    [string]$RootPath = ".",
+
+    [ValidatePattern('^\d+k$')]
+    [string]$Bitrate = "128k",
+
+    # Elimina el original tras verificar que su OPUS es valido.
+    [switch]$DeleteOriginals,
+
+    # Con -DeleteOriginals: envia los originales a la papelera en vez de
+    # borrarlos definitivamente (no libera espacio hasta vaciarla).
+    [switch]$UseRecycleBin,
+
+    # Muestra lo que se haria sin convertir ni borrar nada.
+    [switch]$DryRun
+)
 
 $ErrorActionPreference = "Continue"
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+if ([string]::IsNullOrWhiteSpace($RootPath)) {
+    $RootPath = "."
+}
+
+if ($UseRecycleBin -and -not $DeleteOriginals) {
+    Write-Host "AVISO: -UseRecycleBin no tiene efecto sin -DeleteOriginals." -ForegroundColor Yellow
+}
+
+if ($UseRecycleBin) {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+}
 
 # ============================================================
 # EJECUTAR FFmpeg SIN GENERAR NativeCommandError FALSOS
@@ -112,6 +144,65 @@ function Invoke-FFprobe {
 $IgnoreMjpegWarning = @(
     'unable to decode APP fields:\s*Invalid data found when processing input'
 )
+
+# ============================================================
+# UTILIDADES
+# ============================================================
+
+function Format-Size {
+    param (
+        [double]$Bytes
+    )
+
+    $sign = ""
+    if ($Bytes -lt 0) {
+        $sign = "-"
+        $Bytes = -$Bytes
+    }
+
+    $units = @("B", "KB", "MB", "GB", "TB")
+    $i = 0
+
+    while ($Bytes -ge 1024 -and $i -lt ($units.Count - 1)) {
+        $Bytes /= 1024
+        $i++
+    }
+
+    if ($i -eq 0) {
+        return "$sign$([int]$Bytes) $($units[$i])"
+    }
+
+    return "$sign{0:N2} {1}" -f $Bytes, $units[$i]
+}
+
+function Write-LogLine {
+    param (
+        [string]$Line
+    )
+
+    [System.IO.File]::AppendAllText(
+        $script:logFile,
+        $Line + "`r`n",
+        $Utf8NoBom
+    )
+}
+
+function Remove-OriginalFile {
+    param (
+        [string]$FilePath
+    )
+
+    if ($UseRecycleBin) {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+            $FilePath,
+            [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+            [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
+        )
+    }
+    else {
+        Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+    }
+}
 
 # ============================================================
 # OBTENER INFORMACION DE LA CARATULA
@@ -336,16 +427,14 @@ function Test-OpusFile {
         return $false
     }
 
-    if ([string]::IsNullOrWhiteSpace("$($streams[0].duration)")) {
-        return $false
-    }
+    $duration = "$($streams[0].duration)"
 
-    if ("$($streams[0].duration)" -eq "N/A") {
+    if ([string]::IsNullOrWhiteSpace($duration) -or $duration -eq "N/A") {
         return $false
     }
 
     try {
-        if ([double]$streams[0].duration -le 0) {
+        if ([double]::Parse($duration, [System.Globalization.CultureInfo]::InvariantCulture) -le 0) {
             return $false
         }
     }
@@ -400,162 +489,19 @@ function Test-OpusCover {
 }
 
 # ============================================================
-# VERIFICAR FFMPEG / FFPROBE
+# CONVERTIR UN ARCHIVO
+# Lanza una excepcion si algo falla. Devuelve el codec de origen.
 # ============================================================
 
-if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
-    Write-Host "ERROR: no se encontro ffmpeg.exe." -ForegroundColor Red
-    exit 1
-}
-
-if (-not (Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
-    Write-Host "ERROR: no se encontro ffprobe.exe." -ForegroundColor Red
-    exit 1
-}
-
-# ============================================================
-# VERIFICAR CARPETA
-# ============================================================
-
-if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
-    Write-Host "ERROR: la carpeta no existe: $RootPath" -ForegroundColor Red
-    exit 1
-}
-
-$root = (Resolve-Path -LiteralPath $RootPath).Path
-
-# ============================================================
-# LOG
-# ============================================================
-
-$logFile = Join-Path $root "convert_to_opus_errors.log"
-
-if (Test-Path -LiteralPath $logFile -PathType Leaf) {
-    Remove-Item `
-        -LiteralPath $logFile `
-        -Force `
-        -ErrorAction Stop
-}
-
-# ============================================================
-# BUSCAR ARCHIVOS DE AUDIO RECURSIVAMENTE
-# ============================================================
-
-$files = @(
-    Get-ChildItem `
-        -LiteralPath $root `
-        -Recurse `
-        -File `
-        -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Extension -match '^\.(mp3|wav|flac|m4a|ogg)$'
-        }
-)
-
-$totalFiles = $files.Count
-$currentFile = 0
-$converted = 0
-$skipped = 0
-$errors = 0
-
-Write-Host ""
-Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "CONVERSOR MP3/WAV/FLAC/M4A/OGG -> OPUS" -ForegroundColor Cyan
-Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "Carpeta raiz: $root" -ForegroundColor White
-Write-Host "Archivos de audio: $totalFiles" -ForegroundColor Yellow
-Write-Host "Bitrate: $Bitrate" -ForegroundColor Yellow
-Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host ""
-
-# ============================================================
-# PROCESAR
-# ============================================================
-
-foreach ($inputFile in $files) {
-
-    $currentFile++
-
-    Write-Progress `
-        -Activity "Convirtiendo a OPUS" `
-        -Status "$currentFile / $totalFiles" `
-        -PercentComplete ([int](($currentFile / [math]::Max($totalFiles, 1)) * 100))
-
-    $outputName = Join-Path `
-        $inputFile.DirectoryName `
-        "$($inputFile.BaseName).opus"
-
-    Write-Host ""
-    Write-Host "==============================================" -ForegroundColor DarkGray
-    Write-Host "[$currentFile/$totalFiles]" -ForegroundColor Cyan
-    Write-Host $inputFile.FullName -ForegroundColor White
-    Write-Host "==============================================" -ForegroundColor DarkGray
-
-    # ========================================================
-    # SI YA EXISTE, VALIDAR ANTES DE SALTAR
-    # ========================================================
-
-    if (Test-Path -LiteralPath $outputName -PathType Leaf) {
-
-        if (Test-OpusFile $outputName) {
-
-            Write-Host "OPUS existente y valido. Saltando." -ForegroundColor Gray
-            $skipped++
-            continue
-        }
-
-        Write-Host "OPUS existente pero invalido. Se regenerara." -ForegroundColor Yellow
-
-        Remove-Item `
-            -LiteralPath $outputName `
-            -Force `
-            -ErrorAction SilentlyContinue
-    }
-
-    # ========================================================
-    # FECHAS
-    # ========================================================
-
-    $fallbackDate = Get-Date
-
-    try {
-        $originalCreation = $inputFile.CreationTime
-        if ($null -eq $originalCreation) {
-            throw "CreationTime no disponible"
-        }
-    }
-    catch {
-        $originalCreation = $fallbackDate
-        Write-Host "CreationTime no disponible -> se usara fecha actual." -ForegroundColor Yellow
-    }
-
-    try {
-        $originalWrite = $inputFile.LastWriteTime
-        if ($null -eq $originalWrite) {
-            throw "LastWriteTime no disponible"
-        }
-    }
-    catch {
-        $originalWrite = $fallbackDate
-        Write-Host "LastWriteTime no disponible -> se usara fecha actual." -ForegroundColor Yellow
-    }
-
-    # ========================================================
-    # TEMPORALES SOLO PARA METADATA Y CARATULA
-    # ========================================================
+function Convert-ToOpus {
+    param (
+        [System.IO.FileInfo]$InputFile,
+        [string]$OutputPath
+    )
 
     $tempId = [Guid]::NewGuid().ToString()
-
-    $tempMetadata = Join-Path `
-        $env:TEMP `
-        "ogg_$tempId.ffmeta"
-
-    $tempCover = Join-Path `
-        $env:TEMP `
-        "ogg_$tempId.jpg"
-
-    $conversionResult = $null
-    $hasCover = $false
+    $tempMetadata = Join-Path $env:TEMP "ogg_$tempId.ffmeta"
+    $tempCover = Join-Path $env:TEMP "ogg_$tempId.jpg"
 
     try {
 
@@ -563,7 +509,7 @@ foreach ($inputFile in $files) {
         # DETECTAR CODEC DE AUDIO
         # ====================================================
 
-        $audioCodec = Get-AudioCodec $inputFile.FullName
+        $audioCodec = Get-AudioCodec $InputFile.FullName
 
         if ([string]::IsNullOrWhiteSpace($audioCodec)) {
             throw "No se pudo detectar el codec de audio."
@@ -575,20 +521,16 @@ foreach ($inputFile in $files) {
         # DETECTAR CARATULA
         # ====================================================
 
-        $coverInfo = Get-CoverInfo $inputFile.FullName
+        $coverInfo = Get-CoverInfo $InputFile.FullName
         $hasCover = $null -ne $coverInfo
 
         if ($hasCover) {
 
-            Write-Host "Caratula encontrada." -ForegroundColor Yellow
-            Write-Host "  Codec: $($coverInfo.codec_name)" -ForegroundColor DarkYellow
-            Write-Host "  Tamano: $($coverInfo.width)x$($coverInfo.height)" -ForegroundColor DarkYellow
+            Write-Host "Caratula encontrada: $($coverInfo.codec_name) $($coverInfo.width)x$($coverInfo.height)" -ForegroundColor DarkYellow
 
             # =================================================
             # EXTRAER METADATOS COMO FFMETADATA UTF-8
             # =================================================
-
-            Write-Host "Leyendo metadatos..." -ForegroundColor Yellow
 
             $metadataResult = Invoke-FFmpeg -Arguments @(
                 "-hide_banner"
@@ -597,7 +539,7 @@ foreach ($inputFile in $files) {
                 "-nostdin"
                 "-y"
                 "-i"
-                $inputFile.FullName
+                $InputFile.FullName
                 "-map_metadata"
                 "0"
                 "-f"
@@ -613,10 +555,8 @@ foreach ($inputFile in $files) {
             }
 
             # =================================================
-            # NORMALIZAR CARATULA
+            # NORMALIZAR CARATULA A JPEG
             # =================================================
-
-            Write-Host "Procesando caratula..." -ForegroundColor Yellow
 
             $coverResult = Invoke-FFmpeg -Arguments @(
                 "-hide_banner"
@@ -625,7 +565,7 @@ foreach ($inputFile in $files) {
                 "-nostdin"
                 "-y"
                 "-i"
-                $inputFile.FullName
+                $InputFile.FullName
                 "-map"
                 "0:$($coverInfo.index)"
                 "-frames:v"
@@ -645,7 +585,7 @@ foreach ($inputFile in $files) {
             }
 
             # =================================================
-            # OBTENER DIMENSIONES DE LA CARATULA LIMPIA
+            # DIMENSIONES DE LA CARATULA LIMPIA
             # =================================================
 
             $normalizedResult = Invoke-FFprobe -Arguments @(
@@ -677,20 +617,15 @@ foreach ($inputFile in $files) {
                 throw "La caratula normalizada no contiene una imagen valida."
             }
 
-            $coverWidth = [UInt32]$normalizedStreams[0].width
-            $coverHeight = [UInt32]$normalizedStreams[0].height
-
             # =================================================
             # CREAR METADATA_BLOCK_PICTURE
             # =================================================
 
-            Write-Host "Creando METADATA_BLOCK_PICTURE..." -ForegroundColor Yellow
-
             $pictureBase64 = New-MetadataBlockPicture `
                 -ImagePath $tempCover `
                 -MimeType "image/jpeg" `
-                -Width $coverWidth `
-                -Height $coverHeight `
+                -Width ([UInt32]$normalizedStreams[0].width) `
+                -Height ([UInt32]$normalizedStreams[0].height) `
                 -Depth ([UInt32]24)
 
             # '=' debe escaparse dentro de FFMETADATA
@@ -705,10 +640,8 @@ foreach ($inputFile in $files) {
                 $Utf8NoBom
             )
 
-            $metadataLines = $metadataText -split "`r?`n"
-
             $filteredLines = @(
-                $metadataLines |
+                $metadataText -split "`r?`n" |
                     Where-Object {
                         $_ -notmatch '^METADATA_BLOCK_PICTURE='
                     }
@@ -721,145 +654,53 @@ foreach ($inputFile in $files) {
                 (($filteredLines -join "`r`n") + "`r`n"),
                 $Utf8NoBom
             )
-
-            Write-Host "Caratula preparada." -ForegroundColor Green
-
-            # =================================================
-            # CONVERSION CON CARATULA
-            # =================================================
-
-            if ($audioCodec -eq "opus") {
-
-                Write-Host "Audio ya es Opus: copiando sin recodificar." -ForegroundColor Cyan
-
-                $conversionResult = Invoke-FFmpeg -Arguments @(
-                    "-hide_banner"
-                    "-loglevel"
-                    "error"
-                    "-nostdin"
-                    "-y"
-                    "-i"
-                    $inputFile.FullName
-                    "-i"
-                    $tempMetadata
-                    "-map"
-                    "0:a:0"
-                    "-map_metadata"
-                    "1"
-                    "-map_chapters"
-                    "0"
-                    "-c:a"
-                    "copy"
-                    "-f"
-                    "opus"
-                    $outputName
-                ) -IgnoreErrorPatterns $IgnoreMjpegWarning
-            }
-            else {
-
-                Write-Host "Convirtiendo a Opus $Bitrate..." -ForegroundColor Cyan
-
-                $conversionResult = Invoke-FFmpeg -Arguments @(
-                    "-hide_banner"
-                    "-loglevel"
-                    "error"
-                    "-nostdin"
-                    "-y"
-                    "-i"
-                    $inputFile.FullName
-                    "-i"
-                    $tempMetadata
-                    "-map"
-                    "0:a:0"
-                    "-map_metadata"
-                    "1"
-                    "-map_chapters"
-                    "0"
-                    "-c:a"
-                    "libopus"
-                    "-b:a"
-                    $Bitrate
-                    "-f"
-                    "opus"
-                    $outputName
-                ) -IgnoreErrorPatterns $IgnoreMjpegWarning
-            }
         }
         else {
-
             Write-Host "Sin caratula embebida." -ForegroundColor DarkGray
-
-            # =================================================
-            # SIN CARATULA: COPIA DIRECTA DE METADATOS
-            # =================================================
-
-            if ($audioCodec -eq "opus") {
-
-                Write-Host "Audio ya es Opus: copiando sin recodificar." -ForegroundColor Cyan
-
-                $conversionResult = Invoke-FFmpeg -Arguments @(
-                    "-hide_banner"
-                    "-loglevel"
-                    "error"
-                    "-nostdin"
-                    "-y"
-                    "-i"
-                    $inputFile.FullName
-                    "-map"
-                    "0:a:0"
-                    "-map_metadata"
-                    "0"
-                    "-map_chapters"
-                    "0"
-                    "-c:a"
-                    "copy"
-                    "-f"
-                    "opus"
-                    $outputName
-                ) -IgnoreErrorPatterns $IgnoreMjpegWarning
-            }
-            else {
-
-                Write-Host "Convirtiendo a Opus $Bitrate..." -ForegroundColor Cyan
-
-                $conversionResult = Invoke-FFmpeg -Arguments @(
-                    "-hide_banner"
-                    "-loglevel"
-                    "error"
-                    "-nostdin"
-                    "-y"
-                    "-i"
-                    $inputFile.FullName
-                    "-map"
-                    "0:a:0"
-                    "-map_metadata"
-                    "0"
-                    "-map_chapters"
-                    "0"
-                    "-c:a"
-                    "libopus"
-                    "-b:a"
-                    $Bitrate
-                    "-f"
-                    "opus"
-                    $outputName
-                ) -IgnoreErrorPatterns $IgnoreMjpegWarning
-            }
         }
 
         # ====================================================
-        # COMPROBAR RESULTADO DE FFMPEG
+        # CONVERSION
         # ====================================================
 
-        if ($null -eq $conversionResult) {
-            throw "FFmpeg no devolvio ningun resultado."
+        $ffArgs = @(
+            "-hide_banner"
+            "-loglevel"
+            "error"
+            "-nostdin"
+            "-y"
+            "-i"
+            $InputFile.FullName
+        )
+
+        if ($hasCover) {
+            # Metadatos (con la caratula) desde el FFMETADATA preparado
+            $ffArgs += @("-i", $tempMetadata, "-map", "0:a:0", "-map_metadata", "1")
         }
+        else {
+            $ffArgs += @("-map", "0:a:0", "-map_metadata", "0")
+        }
+
+        $ffArgs += @("-map_chapters", "0")
+
+        if ($audioCodec -eq "opus") {
+            Write-Host "Audio ya es Opus: copiando sin recodificar..." -ForegroundColor Cyan
+            $ffArgs += @("-c:a", "copy")
+        }
+        else {
+            Write-Host "Convirtiendo a Opus $Bitrate..." -ForegroundColor Cyan
+            $ffArgs += @("-c:a", "libopus", "-b:a", $Bitrate)
+        }
+
+        $ffArgs += @("-f", "opus", $OutputPath)
+
+        $conversionResult = Invoke-FFmpeg `
+            -Arguments $ffArgs `
+            -IgnoreErrorPatterns $IgnoreMjpegWarning
 
         if ($conversionResult.ExitCode -ne 0) {
 
-            $detail = (
-                $conversionResult.AllOutput -join "`r`n"
-            ).Trim()
+            $detail = ($conversionResult.AllOutput -join "`r`n").Trim()
 
             if ([string]::IsNullOrWhiteSpace($detail)) {
                 $detail = "FFmpeg termino con codigo $($conversionResult.ExitCode)."
@@ -869,172 +710,402 @@ foreach ($inputFile in $files) {
         }
 
         # ====================================================
-        # VALIDAR OPUS
+        # VALIDAR RESULTADO
         # ====================================================
 
-        Write-Host "Validando OPUS..." -ForegroundColor Yellow
-
-        if (-not (Test-OpusFile $outputName)) {
+        if (-not (Test-OpusFile $OutputPath)) {
             throw "El OPUS generado no paso la validacion."
         }
 
-        # ====================================================
-        # VALIDAR CARATULA
-        # ====================================================
-
-        if ($hasCover) {
-
-            if (-not (Test-OpusCover $outputName)) {
-                throw "El OPUS fue creado pero no contiene una caratula valida."
-            }
-
-            Write-Host "Caratula: OK" -ForegroundColor Green
+        if ($hasCover -and -not (Test-OpusCover $OutputPath)) {
+            throw "El OPUS fue creado pero no contiene una caratula valida."
         }
 
         # ====================================================
         # RESTAURAR FECHAS
         # ====================================================
 
-        $newFile = Get-Item `
-            -LiteralPath $outputName `
-            -ErrorAction Stop
+        $fallbackDate = Get-Date
+        $newFile = Get-Item -LiteralPath $OutputPath -ErrorAction Stop
+
+        $creation = $InputFile.CreationTime
+        if ($null -eq $creation) { $creation = $fallbackDate }
+
+        $lastWrite = $InputFile.LastWriteTime
+        if ($null -eq $lastWrite) { $lastWrite = $fallbackDate }
 
         try {
-            $newFile.CreationTime = $originalCreation
-            Write-Host "CreationTime: conservada" -ForegroundColor DarkGreen
+            $newFile.CreationTime = $creation
         }
         catch {
-            Write-Host "No se pudo conservar CreationTime -> usando fecha actual." -ForegroundColor Yellow
-
-            try {
-                $newFile.CreationTime = $fallbackDate
-            }
-            catch {
-            }
+            Write-Host "No se pudo conservar CreationTime." -ForegroundColor Yellow
         }
 
         try {
-            $newFile.LastWriteTime = $originalWrite
-            Write-Host "LastWriteTime: conservada" -ForegroundColor DarkGreen
+            $newFile.LastWriteTime = $lastWrite
         }
         catch {
-            Write-Host "No se pudo conservar LastWriteTime -> usando fecha actual." -ForegroundColor Yellow
-
-            try {
-                $newFile.LastWriteTime = $fallbackDate
-            }
-            catch {
-            }
+            Write-Host "No se pudo conservar LastWriteTime." -ForegroundColor Yellow
         }
 
-        # ====================================================
-        # RESULTADO
-        # ====================================================
+        $coverText = if ($hasCover) { "caratula OK" } else { "sin caratula" }
+        Write-Host "OPUS valido ($coverText, metadatos UTF-8 OK)." -ForegroundColor Green
 
-        Write-Host "" 
-        Write-Host "COMPLETADO:" -ForegroundColor Green
-        Write-Host "  $outputName" -ForegroundColor Green
-
-        if ($hasCover) {
-            Write-Host "  Caratula: OK" -ForegroundColor Green
-        }
-        else {
-            Write-Host "  Caratula: no existia" -ForegroundColor DarkGray
-        }
-
-        Write-Host "  Metadatos UTF-8: OK" -ForegroundColor Green
-
-        if ($audioCodec -eq "opus") {
-            Write-Host "  Audio: copia directa (ya era Opus)" -ForegroundColor Green
-        }
-        else {
-            Write-Host "  Audio: Opus $Bitrate" -ForegroundColor Green
-        }
-
-        $converted++
-    }
-    catch {
-
-        $errors++
-
-        Write-Host "" 
-        Write-Host "ERROR:" -ForegroundColor Red
-        Write-Host "  $($inputFile.FullName)" -ForegroundColor Red
-        Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
-
-        $logLine =
-            "[ERROR] $($inputFile.FullName) :: $($_.Exception.Message)"
-
-        [System.IO.File]::AppendAllText(
-            $logFile,
-            $logLine + "`r`n",
-            $Utf8NoBom
-        )
-
-        # Eliminar OPUS incompleto/incorrecto
-        if (Test-Path -LiteralPath $outputName -PathType Leaf) {
-
-            Remove-Item `
-                -LiteralPath $outputName `
-                -Force `
-                -ErrorAction SilentlyContinue
-        }
+        return $audioCodec
     }
     finally {
 
-        # ====================================================
-        # LIMPIAR TEMPORALES
-        # ====================================================
-
-        @(
-            $tempMetadata
-            $tempCover
-        ) |
-        ForEach-Object {
-
-            if (
-                $_ -and
-                (Test-Path -LiteralPath $_)
-            ) {
-
-                Remove-Item `
-                    -LiteralPath $_ `
-                    -Force `
-                    -ErrorAction SilentlyContinue
+        # Limpiar temporales
+        foreach ($temp in @($tempMetadata, $tempCover)) {
+            if ($temp -and (Test-Path -LiteralPath $temp)) {
+                Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
             }
         }
     }
 }
 
 # ============================================================
-# TERMINAR PROGRESS
+# VERIFICAR FFMPEG / FFPROBE
 # ============================================================
 
-Write-Progress `
-    -Activity "Convirtiendo a OPUS" `
-    -Completed
+if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
+    Write-Host "ERROR: no se encontro ffmpeg.exe." -ForegroundColor Red
+    exit 1
+}
+
+if (-not (Get-Command ffprobe.exe -ErrorAction SilentlyContinue)) {
+    Write-Host "ERROR: no se encontro ffprobe.exe." -ForegroundColor Red
+    exit 1
+}
+
+# ============================================================
+# VERIFICAR CARPETA
+# ============================================================
+
+if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
+    Write-Host "ERROR: la carpeta no existe: $RootPath" -ForegroundColor Red
+    exit 1
+}
+
+$root = (Resolve-Path -LiteralPath $RootPath).Path
+
+# ============================================================
+# LOG
+# ============================================================
+
+$logFile = Join-Path $root "convert_to_opus_errors.log"
+
+if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+    Remove-Item -LiteralPath $logFile -Force -ErrorAction Stop
+}
+
+# ============================================================
+# BUSCAR ARCHIVOS DE AUDIO RECURSIVAMENTE
+# ============================================================
+
+$files = @(
+    Get-ChildItem `
+        -LiteralPath $root `
+        -Recurse `
+        -File `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Extension -match '^\.(mp3|wav|flac|m4a|ogg)$'
+        } |
+        Sort-Object FullName
+)
+
+# Originales que comparten carpeta + nombre base generan el mismo .opus:
+# nunca se borran automaticamente.
+$sharedOpus = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+$files |
+    Group-Object { Join-Path $_.DirectoryName "$($_.BaseName).opus" } |
+    Where-Object { $_.Count -gt 1 } |
+    ForEach-Object { [void]$sharedOpus.Add($_.Name) }
+
+$countedOpus = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+$totalFiles = $files.Count
+$currentFile = 0
+
+$converted = 0
+$skipped = 0
+$errors = 0
+$deleted = 0
+$notDeleted = 0
+$deleteErrors = 0
+
+# Bytes
+$sourceBytesConverted = [long]0   # originales convertidos en esta ejecucion
+$opusBytesConverted = [long]0     # OPUS generados en esta ejecucion
+$sourceBytesExisting = [long]0    # originales que ya tenian OPUS valido
+$opusBytesExisting = [long]0      # esos OPUS ya existentes
+$bytesDeleted = [long]0           # originales eliminados
+
+$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+Write-Host ""
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host "CONVERSOR MP3/WAV/FLAC/M4A/OGG -> OPUS" -ForegroundColor Cyan
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host "Carpeta raiz      : $root" -ForegroundColor White
+Write-Host "Archivos de audio : $totalFiles ($(Format-Size (($files | Measure-Object Length -Sum).Sum)))" -ForegroundColor Yellow
+Write-Host "Bitrate           : $Bitrate" -ForegroundColor Yellow
+
+if ($DeleteOriginals) {
+    $mode = if ($UseRecycleBin) { "SI (a la papelera)" } else { "SI (definitivo)" }
+    Write-Host "Borrar originales : $mode" -ForegroundColor Red
+}
+else {
+    Write-Host "Borrar originales : NO (usa -DeleteOriginals)" -ForegroundColor Green
+}
+
+if ($sharedOpus.Count -gt 0) {
+    Write-Host "Nombres repetidos : $($sharedOpus.Count) (sus originales no se borraran)" -ForegroundColor Yellow
+}
+
+if ($DryRun) {
+    Write-Host ""
+    Write-Host "MODO VISTA PREVIA (-DryRun): no se convertira ni borrara nada." -ForegroundColor Magenta
+}
+
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host ""
+
+# ============================================================
+# PROCESAR
+# ============================================================
+
+foreach ($inputFile in $files) {
+
+    $currentFile++
+
+    Write-Progress `
+        -Activity "Convirtiendo a OPUS" `
+        -Status "$currentFile / $totalFiles - $($inputFile.Name)" `
+        -PercentComplete ([int](($currentFile / [math]::Max($totalFiles, 1)) * 100))
+
+    $outputName = Join-Path $inputFile.DirectoryName "$($inputFile.BaseName).opus"
+    $isShared = $sharedOpus.Contains($outputName)
+
+    Write-Host ""
+    Write-Host "[$currentFile/$totalFiles] $($inputFile.FullName)" -ForegroundColor Cyan
+
+    # ========================================================
+    # CONVERTIR (O SALTAR SI YA EXISTE UN OPUS VALIDO)
+    # ========================================================
+
+    $opusOk = $false
+
+    if (Test-OpusFile $outputName) {
+
+        Write-Host "OPUS existente y valido. Saltando conversion." -ForegroundColor Gray
+
+        $skipped++
+        $opusOk = $true
+
+        # Un OPUS compartido solo se cuenta una vez en las estadisticas
+        if ($countedOpus.Add($outputName)) {
+            $sourceBytesExisting += $inputFile.Length
+            $opusBytesExisting += (Get-Item -LiteralPath $outputName).Length
+        }
+    }
+    elseif ($DryRun) {
+
+        Write-Host "[VISTA PREVIA] Se convertiria a: $outputName" -ForegroundColor Magenta
+        $converted++
+        $sourceBytesConverted += $inputFile.Length
+
+        # Simular que el OPUS quedaria bien para mostrar el borrado
+        $opusOk = $true
+    }
+    else {
+
+        if (Test-Path -LiteralPath $outputName -PathType Leaf) {
+            Write-Host "OPUS existente pero invalido. Se regenerara." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $outputName -Force -ErrorAction SilentlyContinue
+        }
+
+        try {
+            [void](Convert-ToOpus -InputFile $inputFile -OutputPath $outputName)
+
+            $opusSize = (Get-Item -LiteralPath $outputName).Length
+
+            $converted++
+            $opusOk = $true
+            [void]$countedOpus.Add($outputName)
+            $sourceBytesConverted += $inputFile.Length
+            $opusBytesConverted += $opusSize
+
+            $ratio = if ($inputFile.Length -gt 0) { 100 - (100 * $opusSize / $inputFile.Length) } else { 0 }
+
+            Write-Host ("COMPLETADO: {0} -> {1} ({2:N0}% menos)" -f `
+                (Format-Size $inputFile.Length), (Format-Size $opusSize), $ratio) -ForegroundColor Green
+        }
+        catch {
+
+            $errors++
+
+            Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+            Write-LogLine "[ERROR] $($inputFile.FullName) :: $($_.Exception.Message)"
+
+            # Eliminar OPUS incompleto/incorrecto
+            if (Test-Path -LiteralPath $outputName -PathType Leaf) {
+                Remove-Item -LiteralPath $outputName -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # ========================================================
+    # ELIMINAR ORIGINAL (SOLO CON -DeleteOriginals Y OPUS VALIDO)
+    # ========================================================
+
+    if (-not $DeleteOriginals -or -not $opusOk) {
+        continue
+    }
+
+    if ($isShared) {
+
+        $notDeleted++
+
+        Write-Host "NO SE BORRA: otro original de la carpeta comparte el mismo .opus." -ForegroundColor Yellow
+        Write-LogLine "[AVISO] No borrado (nombre base repetido): $($inputFile.FullName)"
+        continue
+    }
+
+    if ($DryRun) {
+
+        Write-Host "[VISTA PREVIA] Se eliminaria el original." -ForegroundColor Magenta
+        $deleted++
+        $bytesDeleted += $inputFile.Length
+        continue
+    }
+
+    try {
+        Remove-OriginalFile $inputFile.FullName
+
+        $deleted++
+        $bytesDeleted += $inputFile.Length
+
+        $where = if ($UseRecycleBin) { " (papelera)" } else { "" }
+        Write-Host "Original eliminado$where." -ForegroundColor DarkGreen
+    }
+    catch {
+
+        $deleteErrors++
+
+        Write-Host "ERROR AL ELIMINAR: $($_.Exception.Message)" -ForegroundColor Red
+        Write-LogLine "[DELETE_ERROR] $($inputFile.FullName) :: $($_.Exception.Message)"
+    }
+}
+
+Write-Progress -Activity "Convirtiendo a OPUS" -Completed
+
+$stopwatch.Stop()
 
 # ============================================================
 # RESUMEN
 # ============================================================
 
+$elapsed = $stopwatch.Elapsed
+$elapsedText = "{0:00}:{1:00}:{2:00}" -f [int][math]::Floor($elapsed.TotalHours), $elapsed.Minutes, $elapsed.Seconds
+
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "PROCESO FINALIZADO" -ForegroundColor Cyan
+if ($DryRun) {
+    Write-Host "VISTA PREVIA FINALIZADA (no se modifico nada)" -ForegroundColor Magenta
+}
+else {
+    Write-Host "PROCESO FINALIZADO" -ForegroundColor Cyan
+}
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "Carpeta raiz : $root" -ForegroundColor White
-Write-Host "Encontrados  : $totalFiles" -ForegroundColor White
-Write-Host "Convertidos  : $converted" -ForegroundColor Green
-Write-Host "Saltados     : $skipped" -ForegroundColor Yellow
-Write-Host "Errores      : $errors" -ForegroundColor Red
+Write-Host "Carpeta raiz   : $root" -ForegroundColor White
+Write-Host "Tiempo total   : $elapsedText" -ForegroundColor White
+Write-Host "Encontrados    : $totalFiles" -ForegroundColor White
+Write-Host "Convertidos    : $converted" -ForegroundColor Green
+Write-Host "Ya existian    : $skipped" -ForegroundColor Yellow
+Write-Host "Errores        : $errors" -ForegroundColor Red
+
+if ($DeleteOriginals) {
+    Write-Host "Eliminados     : $deleted" -ForegroundColor Green
+    Write-Host "No eliminados  : $notDeleted" -ForegroundColor Yellow
+    Write-Host "Errores borrado: $deleteErrors" -ForegroundColor Red
+}
+
+# ------------------------------------------------------------
+# ESPACIO
+# ------------------------------------------------------------
+
+Write-Host ""
+Write-Host "---------------- ESPACIO ---------------------" -ForegroundColor Cyan
+
+if ($DryRun) {
+    Write-Host "Originales a convertir : $(Format-Size $sourceBytesConverted)" -ForegroundColor White
+    Write-Host "(el tamano final del OPUS solo se conoce tras convertir)" -ForegroundColor DarkGray
+}
+elseif ($converted -gt 0) {
+    $savedConverted = $sourceBytesConverted - $opusBytesConverted
+    $pct = if ($sourceBytesConverted -gt 0) { 100 * $savedConverted / $sourceBytesConverted } else { 0 }
+
+    Write-Host "Originales convertidos : $(Format-Size $sourceBytesConverted)" -ForegroundColor White
+    Write-Host "OPUS generados         : $(Format-Size $opusBytesConverted)" -ForegroundColor White
+    Write-Host ("Ahorro de la conversion: {0} ({1:N1}%)" -f (Format-Size $savedConverted), $pct) -ForegroundColor Green
+}
+else {
+    Write-Host "No se convirtio ningun archivo en esta ejecucion." -ForegroundColor DarkGray
+}
+
+if ($sourceBytesExisting -gt 0) {
+    $savedExisting = $sourceBytesExisting - $opusBytesExisting
+    Write-Host ("Ahorro de OPUS previos : {0} ({1} -> {2})" -f `
+        (Format-Size $savedExisting), (Format-Size $sourceBytesExisting), (Format-Size $opusBytesExisting)) -ForegroundColor DarkGreen
+}
+
+if ($DeleteOriginals) {
+
+    $label = if ($DryRun) { "Se eliminarian        " } else { "Originales eliminados " }
+    Write-Host "$label : $(Format-Size $bytesDeleted)" -ForegroundColor White
+
+    if ($DryRun) {
+        # Nada mas que calcular
+    }
+    elseif ($UseRecycleBin) {
+        Write-Host "Los originales estan en la papelera: el espacio se libera al vaciarla." -ForegroundColor Yellow
+    }
+    else {
+        # Variacion real del disco en esta ejecucion
+        $net = $bytesDeleted - $opusBytesConverted
+
+        if ($net -ge 0) {
+            Write-Host "Espacio liberado (neto): $(Format-Size $net)" -ForegroundColor Green
+        }
+        else {
+            Write-Host "Espacio extra usado    : $(Format-Size (-$net))" -ForegroundColor Yellow
+        }
+    }
+}
+elseif (-not $DryRun -and $converted -gt 0) {
+    Write-Host "Espacio extra usado    : $(Format-Size $opusBytesConverted) (los originales se conservan)" -ForegroundColor Yellow
+    Write-Host "Usa -DeleteOriginals para liberar el espacio." -ForegroundColor DarkGray
+}
+
 Write-Host ""
 
-if ($errors -eq 0) {
-    Write-Host "Todas las conversiones terminaron correctamente." -ForegroundColor Green
+if ($errors -eq 0 -and $deleteErrors -eq 0) {
+    Write-Host "Todo termino correctamente." -ForegroundColor Green
 }
 else {
     Write-Host "Hay archivos con errores. Revisa:" -ForegroundColor Yellow
     Write-Host $logFile -ForegroundColor White
 }
 
+if ($notDeleted -gt 0) {
+    Write-Host "Hay originales no borrados por compartir nombre; revisalos a mano (ver log)." -ForegroundColor Yellow
+}
+
 Write-Host ""
+
+if ($errors -gt 0 -or $deleteErrors -gt 0) {
+    exit 1
+}
